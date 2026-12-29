@@ -22,6 +22,10 @@ static NSString *const kClickSound = @"/System/Library/Input Methods/Assistive C
 static const CGFloat kDragStart = 6;
 // Between a keyboard that floats and the edge of the screen it settles at.
 static const CGFloat kEdgeGap = 6;
+// A keyboard that is being dragged shows what is under it.
+static const CGFloat kDraggedAlpha = 0.8;
+// How long it takes to settle where it was dropped, and the two halves of a change of layout: the user changes it often.
+static const NSTimeInterval kSettle = 0.18, kLayoutOut = 0.06, kLayoutIn = 0.12;
 // What the keyboard remembers: the layout, where the one that floats was left, and whether the wide one was left at the top.
 static NSString *const kLayoutKey = @"layout", *const kFloatOriginKey = @"floatOrigin", *const kWideAtTopKey = @"wideAtTop";
 // Set when the user has turned the click off: `defaults write org.erhai.inputmethod.touchkeyboard silent -bool true` does too.
@@ -65,6 +69,7 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 - (void)enter:(id)controller client:(id<IMKTextInput>)client;
 - (void)leave:(id)controller;
 - (BOOL)isOn:(unsigned)key;
+- (BOOL)isDown:(unsigned)key;
 - (NSString *)legend:(unsigned)key;
 - (unsigned)layout;
 - (void)nextLayout;
@@ -230,20 +235,25 @@ static Keyboard *keyboard;
         const TouchRect r = touch_rect(key, width, height);
         NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.05, unit * 0.05);
         if (!NSIntersectsRect(cap, dirty)) continue;
-        const BOOL on = [keyboard isOn:key] || [self moves:key];
+        // What stays on is in the accent colour, and so is the Globe key while it is held to speak; a key under a finger lights
+        // up. On the wide layout the keys that type a character are lighter than the others.
+        const BOOL down = [keyboard isDown:key];
+        const BOOL on = [keyboard isOn:key] || [self moves:key] || (down && kTouchKeys[key].usage == kTouchGlobe);
         // The keys at the rim keep as far from it as from each other.
         const CGFloat rim = unit * 0.05;
         if (r.x < 1) cap.origin.x += rim, cap.size.width -= rim;
         if (r.x + r.w > width - 1) cap.size.width -= rim;
         if (r.y < 1) cap.origin.y += rim, cap.size.height -= rim;
         if (r.y + r.h > height - 1) cap.size.height -= rim;
-        [on ? NSColor.controlAccentColor : [NSColor colorWithWhite:1 alpha:0.13] setFill];
+        const CGFloat rest = layout->wide || !kTouchKeys[key].name || kTouchKeys[key].usage == kTouchSpace ? 0.15 : 0.08;
+        [on ? NSColor.controlAccentColor : [NSColor colorWithWhite:1 alpha:down ? 0.36 : rest] setFill];
         const CGFloat round = unit * (layout->wide ? 0.2 : 0.14);
         [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:round yRadius:round] fill];
         if (kTouchKeys[key].usage == kTouchSpace) continue;
 
         NSColor *ink = [NSColor colorWithWhite:1 alpha:0.92];
-        const CGFloat size = unit * (kTouchKeys[key].name ? 0.24 : 0.4);
+        // The pad has few keys and is small: its legends are larger for their keys.
+        const CGFloat size = unit * (!kTouchKeys[key].name ? 0.4 : layout->wide ? 0.26 : 0.24);
         if (touch_is_symbol(key)) {
             NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]
                 configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
@@ -279,10 +289,10 @@ static Keyboard *keyboard;
     KeyView *keys;
     BOOL shown, atTop;
     BOOL changing;  // from one layout to the other: the keyboard is fading out or in for that
+    BOOL dragged;   // a finger is moving it
 
     __weak id focus;  // the controller of the client that has it
     BOOL takesText;   // that client does
-    NSRect caret;     // where, empty when the client does not tell
     BOOL locked;
     enum { kNoChoice, kRaise, kLower } choice;  // the user's, until the focus changes
 }
@@ -425,6 +435,8 @@ static Keyboard *keyboard;
 
 - (void)letGo {
     [keys forgetFingers];
+    if (dragged && shown && !changing) panel.alphaValue = 1;
+    dragged = NO;
     [self send:touch_release(&state)];
     [self relabel];
 }
@@ -446,7 +458,11 @@ static Keyboard *keyboard;
 }
 
 - (BOOL)isOn:(unsigned)key {
-    return state.fingers[key] || state.now.modifiers & touch_modifier(key) || (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
+    return state.now.modifiers & touch_modifier(key) || (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
+}
+
+- (BOOL)isDown:(unsigned)key {
+    return state.fingers[key] != 0;
 }
 
 - (NSString *)legend:(unsigned)key {
@@ -501,9 +517,9 @@ static Keyboard *keyboard;
         return;
     }
     changing = YES;
-    [self fade:NO for:0.09 then:^{
+    [self fade:NO for:kLayoutOut then:^{
         change();
-        [self fade:self->shown for:0.2 then:^{
+        [self fade:self->shown for:kLayoutIn then:^{
             self->changing = NO;
             [self away];
         }];
@@ -531,8 +547,9 @@ static NSRect atEdge(NSRect frame, NSRect within) {
     return frame;
 }
 
-// Where the keyboard goes on SCREEN. The wide layout spans it at the bottom, or at the top when it was left there, and takes the
-// other of the two when it would cover the caret. The other layout floats where it was left, at first in the lower right corner.
+// Where the keyboard goes on SCREEN. The wide layout spans it at the bottom, or at the top when it was left there: it does not
+// move by itself, since at the top the hands that type on it cover the screen. The other layout floats where it was left, at
+// first in the lower right corner.
 - (NSRect)placeOn:(NSScreen *)screen {
     const TouchLayout *shape = &kTouchLayouts[layout];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -542,8 +559,6 @@ static NSRect atEdge(NSRect frame, NSRect within) {
         NSRect above = place;
         above.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
         atTop = [defaults boolForKey:kWideAtTopKey];
-        // A caret may have no width, and then intersects nothing.
-        if (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), atTop ? above : place)) atTop = !atTop;
         return atTop ? above : place;
     }
     const CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
@@ -552,7 +567,8 @@ static NSRect atEdge(NSRect frame, NSRect within) {
     const CGFloat scale = millimetres > 0 ? screen.frame.size.width / millimetres : 5.5;
     const NSRect within = screen.visibleFrame;
     place.size = NSMakeSize(round(shape->wide * scale), round(shape->tall * scale));
-    glass.layer.cornerRadius = round(place.size.height / shape->rows * 0.24);
+    // Concentric with the caps: their radius and their distance from the rim.
+    glass.layer.cornerRadius = round(place.size.height / shape->rows * 0.3);
     NSString *left = [defaults stringForKey:kFloatOriginKey];
     place.origin = left ? NSPointFromString(left) : NSMakePoint(NSMaxX(within) - place.size.width, NSMinY(within) + within.size.height / 4);
     place = atEdge(place, within);
@@ -568,6 +584,8 @@ static NSRect atEdge(NSRect frame, NSRect within) {
     if (kTouchLayouts[layout].wide) frame.origin.x = MAX(NSMinX(screen.frame), MIN(origin.x, NSMaxX(screen.frame) - frame.size.width));
     frame.origin.y = MAX(NSMinY(screen.frame), MIN(origin.y, NSMaxY(screen.visibleFrame) - frame.size.height));
     [panel setFrameOrigin:frame.origin];
+    if (!dragged) panel.alphaValue = kDraggedAlpha;
+    dragged = YES;
 }
 
 - (void)dropped {
@@ -576,11 +594,15 @@ static NSRect atEdge(NSRect frame, NSRect within) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (kTouchLayouts[layout].wide) [defaults setObject:NSStringFromPoint(panel.frame.origin) forKey:kFloatOriginKey];
     else [defaults setBool:NSMidY(panel.frame) > NSMidY(screen.frame) forKey:kWideAtTopKey];
-    // The caret may be where the keyboard was left: it stays there until the focus changes.
-    const NSRect at = caret;
-    caret = NSZeroRect;
-    [panel setFrame:[self placeOn:screen] display:YES animate:YES];
-    caret = at;
+    dragged = NO;
+    const NSRect place = [self placeOn:screen];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = kSettle;
+        context.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.23 :1 :0.32 :1];
+        [self->panel.animator setFrame:place display:YES];
+        // Not while it fades for another reason: that fade ends as the keyboard is to be.
+        if (self->shown && !self->changing) self->panel.animator.alphaValue = 1;
+    }];
 }
 
 #pragma mark Coming and going
@@ -609,8 +631,6 @@ static NSRect atEdge(NSRect frame, NSRect within) {
         // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
         self->takesText = client.length != INT_MAX &&
                           ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
-        self->caret = NSZeroRect;
-        [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
         self->choice = kNoChoice;
         [self settleAfter:0];
     });
@@ -621,7 +641,6 @@ static NSRect atEdge(NSRect frame, NSRect within) {
     if (focus != controller) return;
     focus = nil;
     takesText = NO;
-    caret = NSZeroRect;
     [self settleAfter:kNextField];
 }
 

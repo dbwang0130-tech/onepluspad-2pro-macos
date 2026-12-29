@@ -20,11 +20,10 @@ static void testLayout() {
     unsigned next = 0;
     for (unsigned l = 0; l < kTouchLayoutCount; ++l) {
         const TouchLayout &layout = kTouchLayouts[l];
-        // The layouts follow each other in the table, and each begins with the key that changes the layout, at the top left.
+        // The layouts follow each other in the table.
         assert(layout.first == next && layout.count > 0 && (layout.wide == 0) == (layout.tall == 0));
         next = layout.first + layout.count;
-        assert(kTouchKeys[layout.first].usage == kTouchSwitch && kTouchKeys[layout.first].row == 0);
-        unsigned row = 0, hide = 0;
+        unsigned row = 0, hide = 0, change = 0, quarters[kTouchRows] = {};
         std::set<unsigned> usages;
         for (unsigned k = layout.first; k < next; ++k) {
             const TouchKey &key = kTouchKeys[k];
@@ -34,11 +33,16 @@ static void testLayout() {
             assert(key.quarters > 0 && usages.insert(key.usage).second);
             assert((key.name == nullptr) == (key.mac != kTouchNoCode));
             hide += key.usage == kTouchHide;
+            change += key.usage == kTouchSwitch;
+            if (touch_half(k) != 2) quarters[key.row] += key.quarters;
         }
-        assert(row + 1 == layout.rows && hide == 1);
+        assert(row + 1 == layout.rows && hide == 1 && change == 1);
+        // The wide layout's rows are all as wide in quarters: a key is above the ones a keyboard has it above.
+        if (!layout.wide)
+            for (unsigned r = 0; r < layout.rows; ++r) assert(quarters[r] == kTouchRowQuarters);
 
         const std::vector<std::vector<float>> wide = {{1696, 1200}, {1200, 1696}, {3392, 2400}, {2400, 3392}, {1132, 800}, {800, 1132}};
-        const std::vector<std::vector<float>> floats = {{341, 204}, {620, 370}};
+        const std::vector<std::vector<float>> floats = {{275, 165}, {550, 330}};
         for (const auto &screen : layout.wide ? floats : wide) {
             const float w = screen[0], h = layout.wide ? screen[1] : touch_height(w, screen[1]);
             if (!layout.wide) {
@@ -60,8 +64,23 @@ static void testLayout() {
             // As much as the keyboard and no overlap: no gap either.
             assert(std::fabs(area / (double(w) * h) - 1) < 1e-4);
             assert(touch_hit(l, -1, h / 2, w, h) == kTouchKeyCount && touch_hit(l, w / 2, h, w, h) == kTouchKeyCount);
-            // The key that changes the layout is at the top left corner.
-            assert(touch_hit(l, 1, 1, w, h) == layout.first);
+            // The key that changes the layout: at the pad's top left corner, and on the wide layout left of the one that hides it,
+            // which is at the bottom right corner. The wide layout's top left corner is esc, as on a keyboard.
+            if (layout.wide) {
+                assert(touch_hit(l, 1, 1, w, h) == layout.first && kTouchKeys[layout.first].usage == kTouchSwitch);
+            } else {
+                assert(kTouchKeys[touch_hit(l, 1, 1, w, h)].usage == 0x29);
+                const unsigned corner = touch_hit(l, w - 1, h - 1, w, h);
+                assert(kTouchKeys[corner].usage == kTouchHide && kTouchKeys[corner - 1].usage == kTouchSwitch);
+                // The arrows as on a notebook: up over down in one column, each half a row, between left and right.
+                const unsigned upKey = keyOf(kTouchUp), downKey = keyOf(0x51);
+                const TouchRect u = touch_rect(upKey, w, h), d = touch_rect(downKey, w, h);
+                const TouchRect left = touch_rect(keyOf(0x50), w, h), right = touch_rect(keyOf(kTouchRight), w, h);
+                assert(touch_half(upKey) == 1 && touch_half(downKey) == 2);
+                assert(std::fabs(u.x - d.x) < 0.01f && std::fabs(u.w - d.w) < 0.01f && std::fabs(u.h - d.h) < 0.01f);
+                assert(std::fabs(u.y + u.h - d.y) < 0.01f && std::fabs(u.h + d.h - left.h) < 0.01f);
+                assert(std::fabs(left.x + left.w - u.x) < 0.01f && std::fabs(u.x + u.w - right.x) < 0.01f);
+            }
         }
     }
     assert(next == kTouchKeyCount);
