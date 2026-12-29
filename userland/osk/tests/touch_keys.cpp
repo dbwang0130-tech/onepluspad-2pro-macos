@@ -17,38 +17,80 @@ static unsigned keyOf(unsigned usage) {
 }
 
 static void testLayout() {
-    unsigned quarters[kTouchRows] = {}, row = 0;
-    std::set<unsigned> usages;
-    for (const TouchKey &key : kTouchKeys) {
-        assert(key.row == row || key.row == row + 1);  // touch_rect takes a row's keys to be neighbours in the table
-        row = key.row;
-        quarters[row] += key.quarters;
-        assert(usages.insert(key.usage).second);
-        assert((key.name == nullptr) == (key.mac != kTouchNoCode));
-    }
-    for (unsigned sum : quarters) assert(sum == kTouchRowQuarters);
+    unsigned next = 0;
+    for (unsigned l = 0; l < kTouchLayoutCount; ++l) {
+        const TouchLayout &layout = kTouchLayouts[l];
+        // The layouts follow each other in the table.
+        assert(layout.first == next && layout.count > 0 && (layout.wide == 0) == (layout.tall == 0));
+        next = layout.first + layout.count;
+        unsigned row = 0, hide = 0, change = 0, quarters[kTouchRows] = {};
+        std::set<unsigned> usages;
+        for (unsigned k = layout.first; k < next; ++k) {
+            const TouchKey &key = kTouchKeys[k];
+            assert(touch_layout_of(k) == l);
+            assert(key.row == row || key.row == row + 1);
+            row = key.row;
+            assert(key.quarters > 0 && usages.insert(key.usage).second);
+            assert((key.name == nullptr) == (key.mac != kTouchNoCode));
+            hide += key.usage == kTouchHide;
+            change += key.usage == kTouchSwitch;
+            if (touch_half(k) != 2) quarters[key.row] += key.quarters;
+        }
+        assert(row + 1 == layout.rows && hide == 1 && change == 1);
+        // The wide layout's rows are all as wide in quarters: a key is above the ones a keyboard has it above.
+        if (!layout.wide)
+            for (unsigned r = 0; r < layout.rows; ++r) assert(quarters[r] == kTouchRowQuarters);
 
-    const float screens[][2] = {{1696, 1200}, {1200, 1696}, {3392, 2400}, {2400, 3392}, {1132, 800}, {800, 1132}};
-    for (const auto &screen : screens) {
-        const float w = screen[0], h = touch_height(w, screen[1]);
-        assert(h > 0 && h <= screen[1] * 0.4f);
-        // In portrait there is room for square keys.
-        if (w < screen[1]) assert(std::fabs(h / kTouchRows - w * 4 / kTouchRowQuarters) < 0.01f);
-        double area = 0;
-        for (unsigned a = 0; a < kTouchKeyCount; ++a) {
-            const TouchRect r = touch_rect(a, w, h);
-            assert(r.x >= 0 && r.y >= 0 && r.x + r.w <= w + 0.01f && r.y + r.h <= h + 0.01f);
-            area += double(r.w) * r.h;
-            assert(touch_hit(r.x + r.w / 2, r.y + r.h / 2, w, h) == a);
-            for (unsigned b = 0; b < a; ++b) {
-                const TouchRect o = touch_rect(b, w, h);
-                assert(r.x + 0.01f >= o.x + o.w || o.x + 0.01f >= r.x + r.w || r.y + 0.01f >= o.y + o.h || o.y + 0.01f >= r.y + r.h);
+        const std::vector<std::vector<float>> wide = {{1696, 1200}, {1200, 1696}, {3392, 2400}, {2400, 3392}, {1132, 800}, {800, 1132}};
+        const std::vector<std::vector<float>> floats = {{275, 165}, {550, 330}};
+        for (const auto &screen : layout.wide ? floats : wide) {
+            const float w = screen[0], h = layout.wide ? screen[1] : touch_height(w, screen[1]);
+            if (!layout.wide) {
+                assert(h > 0 && h <= screen[1] * 0.4f);
+                // In portrait there is room for square keys.
+                if (w < screen[1]) assert(std::fabs(h / kTouchRows - w * 4 / kTouchRowQuarters) < 0.01f);
+            }
+            double area = 0;
+            for (unsigned a = layout.first; a < next; ++a) {
+                const TouchRect r = touch_rect(a, w, h);
+                assert(r.x >= 0 && r.y >= 0 && r.x + r.w <= w + 0.01f && r.y + r.h <= h + 0.01f);
+                area += double(r.w) * r.h;
+                assert(touch_hit(l, r.x + r.w / 2, r.y + r.h / 2, w, h) == a);
+                for (unsigned b = layout.first; b < a; ++b) {
+                    const TouchRect o = touch_rect(b, w, h);
+                    assert(r.x + 0.01f >= o.x + o.w || o.x + 0.01f >= r.x + r.w || r.y + 0.01f >= o.y + o.h || o.y + 0.01f >= r.y + r.h);
+                }
+            }
+            // As much as the keyboard and no overlap: no gap either.
+            assert(std::fabs(area / (double(w) * h) - 1) < 1e-4);
+            assert(touch_hit(l, -1, h / 2, w, h) == kTouchKeyCount && touch_hit(l, w / 2, h, w, h) == kTouchKeyCount);
+            // The key that changes the layout: at the pad's top left corner, and on the wide layout left of the one that hides it,
+            // which is at the bottom right corner. The wide layout's top left corner is esc, as on a keyboard.
+            if (layout.wide) {
+                assert(touch_hit(l, 1, 1, w, h) == layout.first && kTouchKeys[layout.first].usage == kTouchSwitch);
+            } else {
+                assert(kTouchKeys[touch_hit(l, 1, 1, w, h)].usage == 0x29);
+                const unsigned corner = touch_hit(l, w - 1, h - 1, w, h);
+                assert(kTouchKeys[corner].usage == kTouchHide && kTouchKeys[corner - 1].usage == kTouchSwitch);
+                // The arrows as on a notebook: up over down in one column, each half a row, between left and right.
+                const unsigned upKey = keyOf(kTouchUp), downKey = keyOf(0x51);
+                const TouchRect u = touch_rect(upKey, w, h), d = touch_rect(downKey, w, h);
+                const TouchRect left = touch_rect(keyOf(0x50), w, h), right = touch_rect(keyOf(kTouchRight), w, h);
+                assert(touch_half(upKey) == 1 && touch_half(downKey) == 2);
+                assert(std::fabs(u.x - d.x) < 0.01f && std::fabs(u.w - d.w) < 0.01f && std::fabs(u.h - d.h) < 0.01f);
+                assert(std::fabs(u.y + u.h - d.y) < 0.01f && std::fabs(u.h + d.h - left.h) < 0.01f);
+                assert(std::fabs(left.x + left.w - u.x) < 0.01f && std::fabs(u.x + u.w - right.x) < 0.01f);
             }
         }
-        // As much as the keyboard and no overlap: no gap either.
-        assert(std::fabs(area / (double(w) * h) - 1) < 1e-4);
-        assert(touch_hit(-1, h / 2, w, h) == kTouchKeyCount && touch_hit(w / 2, h, w, h) == kTouchKeyCount);
     }
+    assert(next == kTouchKeyCount);
+    // The pad's keys: a row of five, the layout key first, over two rows of four with the arrows as on a keyboard.
+    const TouchLayout &pad = kTouchLayouts[kTouchVibe];
+    const uint8_t usages[] = {kTouchSwitch, 0x29, 0x1c, 0x11, 0x2a, kTouchGlobe, kTouchCapsLock, kTouchUp, 0x28, kTouchHide, 0x50, 0x51, kTouchRight};
+    assert(pad.count == sizeof(usages));
+    for (unsigned i = 0; i < pad.count; ++i) assert(kTouchKeys[pad.first + i].usage == usages[i]);
+    const TouchRect up = touch_rect(pad.first + 7, 620, 370), down = touch_rect(pad.first + 11, 620, 370);
+    assert(std::fabs(up.x - down.x) < 0.01f && std::fabs(up.w - down.w) < 0.01f);
 }
 
 // The input bits the descriptor declares, and a usage in them at the place the report has it.

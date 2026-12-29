@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 // Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name; the last two are not
-// on that page.
+// on that page, and the one after them sends nothing: it changes the layout, and moves the keyboard when it is dragged.
 enum {
     kTouchSpace = 0x2c,
     kTouchCapsLock = 0x39,
@@ -19,19 +19,23 @@ enum {
     kTouchModifiers = 0xe0,
     kTouchGlobe = 0xf0,
     kTouchHide = 0xf1,
+    kTouchSwitch = 0xf2,
 };
 
 typedef struct {
     uint8_t usage;
     uint8_t mac;       // kVK_ code (HIToolbox Events.h) of a key whose legend the keyboard layout decides, or kTouchNoCode
     uint8_t row;
-    uint8_t quarters;  // width in quarters of a letter key
+    uint8_t quarters;  // width in quarters of a letter key; a row's keys share the keyboard's width in proportion to these
     const char *name;  // legend of the others; for the arrows and the last two the name of a system symbol
 } TouchKey;
 enum { kTouchNoCode = 0xff, kTouchRows = 5, kTouchRowQuarters = 64 };
+static const char kTouchSwitchSymbol[] = "rectangle.on.rectangle";
 
-// An ANSI Mac keyboard without its function row: the letters are offset from the digits as on a real one.
+// The keys of every layout, one layout after the other (kTouchLayouts). Each has one key that changes the layout: the wide one
+// beside the key that hides it, in the column the arrows leave: up and down share one, as on a notebook's keyboard.
 static const TouchKey kTouchKeys[] = {
+    // An ANSI Mac keyboard without its function row: the letters are offset from the digits as on a real one.
     {0x29, kTouchNoCode, 0, 4, "esc"}, {0x35, 0x32, 0, 4, NULL}, {0x1e, 0x12, 0, 4, NULL}, {0x1f, 0x13, 0, 4, NULL},
     {0x20, 0x14, 0, 4, NULL}, {0x21, 0x15, 0, 4, NULL}, {0x22, 0x17, 0, 4, NULL}, {0x23, 0x16, 0, 4, NULL}, {0x24, 0x1a, 0, 4, NULL},
     {0x25, 0x1c, 0, 4, NULL}, {0x26, 0x19, 0, 4, NULL}, {0x27, 0x1d, 0, 4, NULL}, {0x2d, 0x1b, 0, 4, NULL}, {0x2e, 0x18, 0, 4, NULL},
@@ -48,13 +52,46 @@ static const TouchKey kTouchKeys[] = {
     {kTouchGlobe, kTouchNoCode, 4, 4, "globe"}, {0xe0, kTouchNoCode, 4, 5, "control"}, {0xe2, kTouchNoCode, 4, 5, "option"},
     {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchSpace, kTouchNoCode, 4, 19, "space"}, {0xe7, kTouchNoCode, 4, 5, "command"},
     {0x50, kTouchNoCode, 4, 4, "arrow.left"}, {kTouchUp, kTouchNoCode, 4, 4, "arrow.up"}, {0x51, kTouchNoCode, 4, 4, "arrow.down"},
-    {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 4, "keyboard.chevron.compact.down"},
+    {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchSwitch, kTouchNoCode, 4, 4, kTouchSwitchSymbol},
+    {kTouchHide, kTouchNoCode, 4, 4, "keyboard.chevron.compact.down"},
+    // The keys an assistant in a terminal is answered with: a small pad that floats.
+    {kTouchSwitch, kTouchNoCode, 0, 4, kTouchSwitchSymbol}, {0x29, kTouchNoCode, 0, 4, "esc"},
+    {0x1c, kTouchNoCode, 0, 4, "Y"}, {0x11, kTouchNoCode, 0, 4, "N"}, {0x2a, kTouchNoCode, 0, 4, "del"},
+    {kTouchGlobe, kTouchNoCode, 1, 5, "fn"}, {kTouchCapsLock, kTouchNoCode, 1, 5, "caps"}, {kTouchUp, kTouchNoCode, 1, 5, "arrow.up"},
+    {0x28, kTouchNoCode, 1, 5, "return"},
+    {kTouchHide, kTouchNoCode, 2, 5, "keyboard.chevron.compact.down"}, {0x50, kTouchNoCode, 2, 5, "arrow.left"},
+    {0x51, kTouchNoCode, 2, 5, "arrow.down"}, {kTouchRight, kTouchNoCode, 2, 5, "arrow.right"},
 };
 enum { kTouchKeyCount = sizeof(kTouchKeys) / sizeof(kTouchKeys[0]) };
 
+typedef struct {
+    const char *name;
+    uint8_t first, count;  // its keys in kTouchKeys
+    uint8_t rows;
+    uint8_t wide, tall;    // millimetres, of a layout that floats; 0 of the one that spans the screen
+} TouchLayout;
+enum { kTouchFull, kTouchVibe, kTouchLayoutCount };
+static const TouchLayout kTouchLayouts[kTouchLayoutCount] = {{"full", 0, 66, kTouchRows, 0, 0}, {"vibe", 66, 13, 3, 50, 30}};
+
+static inline unsigned touch_layout_of(unsigned key) {
+    unsigned layout = 0;
+    while (layout + 1 < kTouchLayoutCount && key >= kTouchLayouts[layout + 1].first) ++layout;
+    return layout;
+}
+
+// The Globe key is a symbol, or says fn.
 static inline bool touch_is_symbol(unsigned key) {
     const uint8_t usage = kTouchKeys[key].usage;
-    return usage >= kTouchGlobe || (usage >= kTouchRight && usage <= kTouchUp);
+    return usage > kTouchGlobe || (usage == kTouchGlobe && !strcmp(kTouchKeys[key].name, "globe")) ||
+           (usage >= kTouchRight && usage <= kTouchUp);
+}
+
+// An up arrow with the down arrow after it in its row: the two share a column, each half as tall. 1 the upper, 2 the lower.
+static inline unsigned touch_half(unsigned key) {
+    const TouchKey *k = &kTouchKeys[key];
+    if (k->usage == kTouchUp && key + 1 < sizeof(kTouchKeys) / sizeof(kTouchKeys[0]) && k[1].usage == 0x51 && k[1].row == k->row) return 1;
+    if (k->usage == 0x51 && key > 0 && k[-1].usage == kTouchUp && k[-1].row == k->row) return 2;
+    return 0;
 }
 
 // Letter keys are square, on a screen so wide that the keyboard would take more than two fifths of its height lower.
@@ -67,19 +104,28 @@ typedef struct {
     float x, y, w, h;
 } TouchRect;
 
-// From the top left corner of a keyboard of that size. The keys cover it without a gap: a touch between two legends still counts.
+// From the top left corner of a keyboard of that size showing the key's layout. The keys cover it without a gap: a touch between
+// two legends still counts.
 static inline TouchRect touch_rect(unsigned key, float width, float height) {
-    unsigned before = 0;
-    for (unsigned i = key; i-- > 0 && kTouchKeys[i].row == kTouchKeys[key].row;) before += kTouchKeys[i].quarters;
-    const float x = width * before / kTouchRowQuarters, end = width * (before + kTouchKeys[key].quarters) / kTouchRowQuarters;
-    const float y = height * kTouchKeys[key].row / kTouchRows, bottom = height * (kTouchKeys[key].row + 1) / kTouchRows;
-    const TouchRect r = {x, y, end - x, bottom - y};
+    const TouchLayout *layout = &kTouchLayouts[touch_layout_of(key)];
+    const unsigned half = touch_half(key);
+    unsigned before = 0, row = 0;
+    for (unsigned i = layout->first; i < (unsigned)layout->first + layout->count; ++i) {
+        // The lower of two keys in a column is where the upper one is.
+        if (kTouchKeys[i].row != kTouchKeys[key].row || touch_half(i) == 2) continue;
+        if (i < key && !(half == 2 && i == key - 1)) before += kTouchKeys[i].quarters;
+        row += kTouchKeys[i].quarters;
+    }
+    const float x = width * before / row, end = width * (before + kTouchKeys[key].quarters) / row;
+    const float top = height * kTouchKeys[key].row / layout->rows, bottom = height * (kTouchKeys[key].row + 1) / layout->rows;
+    const float middle = (top + bottom) / 2, y = half == 2 ? middle : top;
+    const TouchRect r = {x, y, end - x, (half == 1 ? middle : bottom) - y};
     return r;
 }
 
-// The key at a point, kTouchKeyCount outside the keyboard.
-static inline unsigned touch_hit(float x, float y, float width, float height) {
-    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+// The key of that layout at a point, kTouchKeyCount outside the keyboard.
+static inline unsigned touch_hit(unsigned layout, float x, float y, float width, float height) {
+    for (unsigned key = kTouchLayouts[layout].first; key < (unsigned)kTouchLayouts[layout].first + kTouchLayouts[layout].count; ++key) {
         const TouchRect r = touch_rect(key, width, height);
         if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return key;
     }

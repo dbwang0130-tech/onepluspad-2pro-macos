@@ -50,7 +50,7 @@ def build(work):
 
     app = root / APP
     shutil.rmtree(app, ignore_errors=True)
-    link('TouchKeyboard', app / 'Contents/MacOS' / NAME, 'AppKit', 'InputMethodKit', 'QuartzCore')
+    link('TouchKeyboard', app / 'Contents/MacOS' / NAME, 'AppKit', 'AudioToolbox', 'InputMethodKit', 'QuartzCore')
     info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName=TITLE['en'], CFBundleExecutable=NAME, CFBundleIdentifier=IDENTIFIER,
                 CFBundleName=TITLE['en'], CFBundlePackageType='APPL', LSMinimumSystemVersion='14.0', LSUIElement=True,
                 InputMethodType='palette', ComponentInvisibleInSystemUI=True, InputMethodConnectionName=f'{IDENTIFIER}_Connection',
